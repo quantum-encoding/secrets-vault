@@ -16,6 +16,13 @@ The phone side is **not a new app** — it is a module inside the existing
 connectivity foundation (pairing, relay channel, remote control). We add an
 approval surface to it, not a fresh binary to install and trust.
 
+> **Status: designed, not built.** Every command, message and check below is a
+> specification. The CLI at this commit has no `secrets devices`, no
+> `verify-and-authorize`, no outstanding-nonce cache, no Mac sealing keypair and no
+> attestation check of any kind; §12 is the checklist, and everything phone-side on it
+> is ⛔. Read this document as the contract the implementation must satisfy — not as a
+> description of a second factor you have today.
+
 ---
 
 ## 1. Security model (read this first)
@@ -333,33 +340,38 @@ authorized it.
 
 ---
 
-## 10. Security properties / guarantees
+## 10. Security properties — the design targets (**none of them shipped**)
+
+Nothing in this section is behaviour you can exercise. Each line is a **requirement on
+the unbuilt implementation** and carries ◻ to say so; §12 reserves ✅ for what already
+exists. When one of these lands, its evidence belongs in §12 — a property earns its
+tick from code, not from this list.
 
 - **Out-of-band second factor.** Approval requires the physical enrolled phone +
-  the owner's biometric/passcode. A same-user Mac adversary has neither. ✅
+  the owner's biometric/passcode. A same-user Mac adversary has neither. ◻
 - **Zero-knowledge relay.** The relay never sees project names, commands, key
   names, or secrets — only sealed blobs routed by an opaque ID. Compromising the
-  relay leaks **nothing** and forges nothing. ✅
+  relay leaks **nothing** and forges nothing. ◻
 - **Mac-controlled challenge.** The nonce is Mac-minted and Mac-verified against a
-  local outstanding-nonce cache; the relay cannot mint or pre-sign challenges. ✅
+  local outstanding-nonce cache; the relay cannot mint or pre-sign challenges. ◻
 - **No silent persistence.** The phone can only grant a ≤60-minute lease; permanent
   access requires a physical local Touch-ID tap on the Mac. A coerced or replayed
-  remote approval can never install a standing foothold. ✅
+  remote approval can never install a standing foothold. ◻
 - **Forgery-proof.** A fabricated approval lacks a valid Secure-Enclave signature
-  from an enrolled device → rejected → fail closed. ✅
-- **Tamper-proof approver.** App Attest rejects a cloned/modified Cosmic Duck. ✅
+  from an enrolled device → rejected → fail closed. ◻
+- **Tamper-proof approver.** App Attest rejects a cloned/modified Cosmic Duck. ◻
 - **Replay-proof.** Single-use Mac nonce (consumed on first use) + short `expires`
-  + the request id must match a *live* pending request. ✅
+  + the request id must match a *live* pending request. ◻
 - **No secret exposure.** Values never leave the Mac; metadata never leaves in the
-  clear. The relay is a transport, not a trust anchor. ✅
+  clear. The relay is a transport, not a trust anchor. ◻
 - **Fail-closed everywhere.** No phone, no answer, bad signature, expired/missing
   nonce, `always`/over-cap lease, revoked device → no grant → exec denied (with the
-  local overlay as fallback). ✅
+  local overlay as fallback). ◻
 - **Biometric-set rotation.** SE key ACL `.biometryCurrentSet` self-invalidates if
   the phone's enrolled fingerprints/face change → a coerced re-enroll can't reuse
-  the old key. ✅
+  the old key. ◻
 - **Lost-phone recovery.** `secrets devices revoke` (Touch-ID gated on the Mac)
-  drops the device record and its routing ID. ✅
+  drops the device record and its routing ID. ◻
 
 ---
 
@@ -368,10 +380,11 @@ authorized it.
 `APPROVAL_PROTOCOL.md` (local Touch ID) and this phone flow are **two transports
 for the same `pending_approvals` request**. aiconductor decides per request (or per
 policy) whether to: show the local overlay, push to the phone, or both (require
-*both* = true 2-of-2). The CLI side is unchanged except for one addition: a
-`verify-and-authorize` path that accepts a sealed, signed phone packet in lieu of a
-local tap **and can only mint a temporary lease**. The registry remains the single
-source of truth, and **permanent grants remain local-Touch-ID-only**.
+*both* = true 2-of-2). The CLI side is unchanged except for one addition, **not yet
+written** (§12): a `verify-and-authorize` path that accepts a sealed, signed phone
+packet in lieu of a local tap **and can only mint a temporary lease**. The registry
+remains the single source of truth, and **permanent grants remain
+local-Touch-ID-only**.
 
 ---
 
@@ -395,6 +408,12 @@ source of truth, and **permanent grants remain local-Touch-ID-only**.
   (with the `pending_approvals` lockfile retained as the durable fallback).
 - ⛔ **New:** aiconductor wiring — seal/forward envelopes to the relay and long-poll
   for the sealed reply; per-request choice of local / phone / both.
+
+Of the four ✅ items, only the second — `pending_approvals` + registry-grant-is-truth
+— is verifiable in *this* repo (`main.rs: ipc_approval`, `registry.rs`). The ztransfer
+relay, the ML-DSA-65 primitives and the Cosmic Duck app are ✅ in **their** repos;
+nothing here builds, links or tests them, so read those marks as "exists elsewhere, to
+be integrated" rather than as claims about this CLI.
 
 The single entitlement that unlocks the whole thing is **Push Notifications**;
 **App Attest**, **Time-Sensitive Notifications**, and end-to-end **HPKE sealing**

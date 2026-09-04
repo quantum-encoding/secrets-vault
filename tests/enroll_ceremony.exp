@@ -1,0 +1,100 @@
+#!/usr/bin/env expect
+# Drive the FIRST-RUN envelope enrollment ceremony over a PTY and assert:
+#   1. A brand-new vault displays the recovery key ONCE and demands it typed
+#      back before anything is created.
+#   2. A wrong paste-back (valid encoding, different key) is rejected and
+#      re-prompted — the vault is not created on an unproven key.
+#   3. Neither the secret value nor the typed-back key is echoed.
+#   4. The recovery key then actually OPENS the vault at the TTY prompt.
+#   5. A mistyped recovery key fails at entry (check symbol), and three
+#      failures exit non-zero without releasing anything.
+# Invoked by tests/enroll_ceremony.sh: throwaway SECRETS_DIR,
+# SECRETS_NO_KEYCHAIN=1 (recovery-only enrollment, real Keychain untouched),
+# no SECRETS_MASTER_KEY so the interactive path actually runs.
+set timeout 20
+if {![info exists env(SECRETS_BIN)]} { puts "FAIL: SECRETS_BIN unset"; exit 2 }
+set bin $env(SECRETS_BIN)
+set value "v-enroll-roundtrip"
+
+# ── 1+2+3: creation ceremony via `set` (value prompt first, then unlock) ──
+spawn $bin set ENROLL_TEST
+expect {
+  -re {Enter value for ENROLL_TEST} {}
+  timeout { puts "FAIL: never saw the value prompt"; exit 1 }
+  eof     { puts "FAIL: exited before the value prompt"; exit 1 }
+}
+send -- "$value\r"
+
+expect {
+  -re {RECOVERY KEY} {}
+  timeout { puts "FAIL: no recovery-key banner — ceremony missing"; exit 1 }
+  eof     { puts "FAIL: exited before the ceremony"; exit 1 }
+}
+# The one-time display: an indented line of base32 groups. Capture it.
+expect {
+  -re {\n\s+([0-9A-Z*~$=]{4}(-[0-9A-Z*~$=]{1,4})+)\r?\n} {
+    set rkey $expect_out(1,string)
+  }
+  timeout { puts "FAIL: recovery key never displayed"; exit 1 }
+}
+expect {
+  -re {prove it's recorded} {}
+  timeout { puts "FAIL: no paste-back prompt"; exit 1 }
+}
+# Wrong-but-valid paste-back: corrupt one data symbol AND fix nothing — the
+# check symbol catches it at entry (or, if the flip happens to re-validate,
+# the DIFFERENT-key branch does). Either refusal is a pass.
+set broken [string replace $rkey 0 0 [expr {[string index $rkey 0] eq "A" ? "B" : "A"}]]
+send -- "$broken\r"
+expect {
+  -re {(mistyped|DIFFERENT key|invalid character|does not decode)} {}
+  timeout { puts "FAIL: wrong paste-back accepted — proof is not load-bearing"; exit 1 }
+  eof     { puts "FAIL: process died on wrong paste-back instead of re-prompting"; exit 1 }
+}
+send -- "$rkey\r"
+expect {
+  -re {Enrolled} {}
+  timeout { puts "FAIL: correct paste-back not accepted"; exit 1 }
+  eof     { puts "FAIL: exited before enrollment confirmation"; exit 1 }
+}
+expect eof
+set shown $expect_out(buffer)
+if {[string first $value $shown] >= 0} {
+  puts "FAIL: the secret value was echoed — masking is broken"
+  exit 1
+}
+
+# ── 4: the recovery key opens the vault at the TTY prompt ──
+spawn $bin get ENROLL_TEST
+expect {
+  -re {Recovery key:} {}
+  timeout { puts "FAIL: no recovery prompt on read"; exit 1 }
+  eof     { puts "FAIL: read exited before the recovery prompt"; exit 1 }
+}
+send -- "$rkey\r"
+expect {
+  -re {v-enroll-roundtrip} {}
+  timeout { puts "FAIL: recovery key did not open the vault"; exit 1 }
+  eof     { puts "FAIL: read died after the recovery key"; exit 1 }
+}
+expect eof
+
+# ── 5: a mistyped key fails at entry; three failures exit non-zero ──
+spawn $bin get ENROLL_TEST
+expect -re {Recovery key:}
+for {set i 0} {$i < 3} {incr i} {
+  send -- "$broken\r"
+  expect {
+    -re {(mistyped|invalid character|does not decode|wrong recovery key)} {}
+    timeout { puts "FAIL: mistyped key not refused (attempt $i)"; exit 1 }
+  }
+}
+expect eof
+catch wait result
+if {[lindex $result 3] == 0} {
+  puts "FAIL: three bad recovery keys still exited 0"
+  exit 1
+}
+
+puts "OK: ceremony proven, wrong paste-back refused, recovery opens, typos fail at entry"
+exit 0

@@ -1,9 +1,10 @@
 [package]
 name = "secrets-vault"
-version = "1.0.0"
-edition = "2021"
-rust-version = "1.70"
-description = "AES-256-GCM encrypted key-value vault with PBKDF2 key derivation. Store API keys and tokens securely instead of plaintext dotfiles."
+version = "2.6.0"
+edition = "2024"
+# Floor set by edition 2024 (1.85); covers div_ceil (1.73) with room to spare.
+rust-version = "1.85"
+description = "AES-256-GCM encrypted key-value vault with per-entry QVLT v2 crypto and a Secure Enclave / recovery-key envelope master (no passphrase). Store API keys and tokens securely instead of plaintext dotfiles."
 license = "MIT"
 repository = "https://github.com/quantum-encoding/secrets-vault"
 homepage = "https://github.com/quantum-encoding/secrets-vault"
@@ -11,7 +12,29 @@ documentation = "https://docs.rs/secrets-vault"
 readme = "README.md"
 keywords = ["encryption", "secrets", "vault", "aes-gcm", "security"]
 categories = ["cryptography", "command-line-utilities"]
-exclude = ["target/", ".DS_Store"]
+# Ship source, README, and the two documents someone depending on this crate has
+# to read: ENVELOPE_DESIGN (how the master key is held) and WINDOWS (which
+# guarantees the port does not carry). Both describe limits of what ships, which
+# is the reader's business.
+#
+# The internal design and protocol docs stay in the repo. They are working
+# documents for changing this code — they carry residual risks against unreleased
+# state, name gaps that are tracked elsewhere, and specify protocols for an app
+# outside this crate. Detached from the repo that tracks them, that reads as a
+# live vulnerability list rather than a design record.
+# .cve_feeds is a scan cache that goes stale immediately.
+exclude = [
+    "target/",
+    ".DS_Store",
+    ".cve_feeds/",
+    "CLAUDE.md",
+    "QVLT2_SPEC.md",
+    "LEASE_DESIGN.md",
+    "APPROVAL_PROTOCOL.md",
+    "BROKER_PROTOCOL.md",
+    "PHONE_2FA_PROTOCOL.md",
+    "AGENT_SECRET_LIFECYCLE.md",
+]
 
 [lib]
 name = "secrets_vault"
@@ -23,28 +46,34 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [dependencies]
-# Core crypto (library only — 4 deps, all pure Rust)
-aes-gcm = "0.10"
-pbkdf2 = "0.12"
-sha2 = "0.10"
+# Core crypto (library only — pure Rust)
+aes-gcm = "0.11"
+pbkdf2 = "0.13"
+sha2 = "0.11"
+hkdf = "0.13"    # QVLT v2: per-entry / manifest / registry key derivation
+hmac = "0.13"    # QVLT v2: manifest MAC (constant-time verify)
+getrandom = "0.4" # salt/nonce entropy (SysRng); replaces the aead OsRng re-export
 zeroize = "1.6"
 
 # CLI binary (optional)
 clap = { version = "4", features = ["derive"], optional = true }
 rpassword = { version = "7.0", optional = true }
-dirs = { version = "5.0", optional = true }
-atty = { version = "0.2", optional = true }
-toml = { version = "0.8", optional = true }   # .secrets.toml project manifest (exec)
+dirs = { version = "6.0", optional = true }
+toml = { version = "0.9", optional = true }   # .secrets.toml project manifest (exec)
 serde = { version = "1", features = ["derive"], optional = true } # registry schema
 serde_json = { version = "1", optional = true }                   # registry (de)serialization
 # Write-only inbox: X25519 sealed envelopes (agent seals with the public recipient,
 # no master key / no tap; only the Keychain identity opens them at merge). Vetted,
 # pure-Rust — default features off, only `armor` for ASCII-armored ciphertext.
-age = { version = "0.11", default-features = false, features = ["armor"], optional = true }
+age = { version = "0.12", default-features = false, features = ["armor"], optional = true }
+# Calendar-scoped lease windows: civil-time evaluation in a NAMED zone at read
+# time (DST-correct; embedded tzdb so an unattended box with no tz files still
+# refuses/serves correctly).
+jiff = { version = "0.2", optional = true }
 
 [features]
 default = ["cli"]
-cli = ["dep:clap", "dep:rpassword", "dep:dirs", "dep:atty", "dep:toml", "dep:serde", "dep:serde_json", "dep:age"]
+cli = ["dep:clap", "dep:rpassword", "dep:dirs", "dep:toml", "dep:serde", "dep:serde_json", "dep:age", "dep:jiff"]
 
 # macOS biometric Keychain (Touch ID) — the master key lives in the Secure
 # Enclave instead of an env var, gated by the access group in secrets.entitlements.
@@ -58,6 +87,30 @@ security-framework-sys = { version = "2.12", features = ["OSX_10_15"] }
 # sysctl KERN_PROC ancestry path.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Windows master key at rest + user presence (keychain_win.rs), owner-only
+# ACLs (winacl.rs) and process-ancestry agent resolution (registry.rs).
+# One crate rather than windows-sys + windows: the Hello gate is WinRT, so a
+# WinRT-capable crate is required anyway, and mixing the two would mean two
+# generated bindings trees for the same Win32 calls.
+[target.'cfg(windows)'.dependencies]
+windows-future = "0.3"      # IAsyncOperation — the WinRT consent call is async
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+features = [
+    "Security_Credentials_UI",              # UserConsentVerifier (Windows Hello)
+    "Win32_Foundation",
+    "Win32_Security",                       # token/SID + DACL plumbing
+    "Win32_Security_Authorization",         # SDDL → DACL, SetNamedSecurityInfo
+    "Win32_Security_Cryptography",          # DPAPI: Crypt(Un)ProtectData
+    "Win32_System_Console",                 # GetConsoleWindow (HWND for Hello)
+    "Win32_System_Diagnostics_ToolHelp",    # process ancestry (agent resolution)
+    "Win32_System_Threading",               # OpenProcessToken, OpenProcess, events
+    "Win32_System_Pipes",                   # session broker: the named pipe itself
+    "Win32_Storage_FileSystem",             # CreateFile/ReadFile/WriteFile on the pipe
+    "Win32_System_IO",                      # overlapped I/O (bounded waits)
+]
 
 [profile.release]
 opt-level = "z"

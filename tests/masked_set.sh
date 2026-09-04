@@ -5,9 +5,9 @@
 #   2. Capture      — the typed value, including a mid-word Backspace edit,
 #                     round-trips through the vault byte-for-byte.
 #
-# Runs against a throwaway SECRETS_DIR + SECRETS_PASSPHRASE, so it never touches
-# the real vault and needs no Touch ID (get_passphrase honours SECRETS_PASSPHRASE
-# before the Keychain). Skips cleanly if `expect` isn't installed.
+# Runs against a throwaway SECRETS_DIR + SECRETS_MASTER_KEY, so it never touches
+# the real vault and needs no Touch ID (acquisition honours the gated env master
+# key before any keystore). Skips cleanly if `expect` isn't installed.
 #
 #   cargo build --release && tests/masked_set.sh
 set -euo pipefail
@@ -20,7 +20,7 @@ command -v expect >/dev/null 2>&1 || { echo "SKIP: expect not installed"; exit 0
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 export SECRETS_BIN="$BIN"
 export SECRETS_DIR="$TMP"
-export SECRETS_PASSPHRASE="masked-test-$$"
+export SECRETS_MASTER_KEY="a5ced0a5ced0a5ced0a5ced0a5ced0a5ced0a5ced0a5ced0a5ced0a5ced0abcd"
 
 # 1. Drive the interactive prompt; assert the value was masked (not echoed).
 expect "$ROOT/tests/masked_set.exp"

@@ -29,7 +29,20 @@ echo -e "${CYAN}Identity:${NC} $IDENTITY"
 # team-prefixed group is profile-free, so no provisioning profile is needed.
 ENTITLEMENTS="$SCRIPT_DIR/secrets.entitlements"
 [ -f "$ENTITLEMENTS" ] || { echo -e "${RED}Missing $ENTITLEMENTS${NC}"; exit 1; }
+# -i pins the code-signing IDENTIFIER, and it is load-bearing rather than
+# cosmetic. The biometric Keychain item's ACL matches this binary's designated
+# requirement, which begins `identifier secrets`:
+#
+#   designated => identifier secrets and anchor apple generic and …OU = VLK8CVU5H3
+#
+# Rust stamps a content-hashed identifier into the binary (secrets-db5cefe673…),
+# and codesign KEEPS whatever it finds unless told otherwise. So signing without
+# -i produces a valid, correctly-entitled binary whose designated requirement no
+# longer matches the ACL — and the failure is not a signing error. It is the
+# vault refusing to unlock on the next Touch ID, with the stored master key
+# still there and unreachable, after an install that reported success.
 codesign --sign "$IDENTITY" \
+    -i secrets \
     --entitlements "$ENTITLEMENTS" \
     --options runtime \
     --force --timestamp \

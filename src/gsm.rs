@@ -1,7 +1,7 @@
 //! Google Secret Manager backend via the `gcloud` CLI.
 //!
 //! No heavy SDK/HTTP deps — reuses the user's existing gcloud auth (and whatever
-//! account/ADC they've configured). Secret VALUES transit gcloud's stdin/stdout,
+//! account/ADC they've configured). Secret values transit gcloud's stdin/stdout,
 //! never argv (so they never appear in `ps`). The acting identity needs
 //! `roles/secretmanager.secretAccessor` (read) + `secretVersionAdder` (write) on
 //! the target project; otherwise gcloud's permission error is surfaced verbatim.
@@ -51,7 +51,6 @@ pub fn access(cfg: &GsmConfig, name: &str) -> Result<String, String> {
 /// doesn't exist yet (idempotent — a create failure is ignored, the add reports
 /// the real error).
 pub fn add(cfg: &GsmConfig, name: &str, value: &str) -> Result<(), String> {
-    // Idempotent create — ignore "already exists".
     let create = cfg.base(&["create", name, "--replication-policy=automatic"]);
     let _ = Command::new("gcloud")
         .args(&create)

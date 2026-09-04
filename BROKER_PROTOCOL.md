@@ -23,8 +23,10 @@ race to shell `secrets authorize` → duplicate work, confusing UX.
 **Claim election is a UX optimization, NOT a security mechanism.** Safety is already
 guaranteed upstream by `APPROVAL_PROTOCOL.md`:
 
-- The only authorization is a **grant in `registry.enc`**, written **only** behind the
-  human's biometric tap inside `secrets authorize`.
+- The only authorization is a **grant in `registry.enc`**, written **only** by the
+  `secrets` binary and only behind the human's biometric tap: `secrets authorize`, or
+  `secrets lease create` for the agent a lease is bound to (APPROVAL_PROTOCOL §1). No
+  host writes it, and no host can widen what it grants.
 - The response file is an untrusted "re-check" beep; the CLI re-reads the registry and
   **fails closed** if no grant landed.
 
@@ -85,8 +87,15 @@ what makes "where does it fire" deterministic-by-preference: the highest-priorit
   takeover, or the human authorized out-of-band via terminal `secrets authorize`),
   **dismiss** the dialog — it's already answered.
 - **On decision:** exactly as APPROVAL_PROTOCOL §4.4 — shell `secrets authorize …`
-  (or nothing, for Deny), then write `<id>_response.json` **only on exit 0** (Deny also
-  beeps: no grant → CLI fails closed). Then unlink `<id>.claim`.
+  (or nothing, for Deny), then write `<id>_response.json` **whatever the outcome**: on
+  success, on a non-zero exit, and on Deny (which runs no command at all). Then unlink
+  `<id>.claim`.
+
+  The beep is the *only* thing the CLI wakes on — it polls for that filename and
+  otherwise waits out its full 30 s timeout. Withholding it after a failed or denied
+  authorization buys no safety, because the CLI re-reads the registry and finds no
+  grant either way; it only turns an immediate, explainable refusal into a
+  half-minute hang. Beep first, and let the registry decide.
 
 ## 5. Host registry (priority + identity)
 

@@ -1,11 +1,11 @@
 //! Pluggable secret backends.
 //!
 //! The local biometric vault is the zero-config default. Any external secret
-//! manager (AWS, Vault, 1Password, Doppler, …) is driven by a GENERIC templated
+//! manager (AWS, Vault, 1Password, Doppler, …) is driven by a templated
 //! command: `{name}` in each arg is replaced with the secret name, read values
-//! come back on the child's **stdout**, and write values are piped to the child's
-//! **stdin** — so a secret value NEVER appears in `argv` (where `ps` would leak it).
-//! This means a new vendor needs no Rust change: a `[backend]` block in
+//! come back on the child's stdout, and write values are piped to the child's
+//! stdin — so a secret value NEVER appears in `argv`, where `ps` would leak it.
+//! A new vendor therefore needs no Rust change: a `[backend]` block in
 //! `.secrets.toml` with the right `read`/`write` command is enough.
 //!
 //! Google Secret Manager keeps its own dedicated path (`gsm.rs`) for backward
@@ -21,7 +21,7 @@ pub enum Backend {
     /// Local AES-256-GCM vault — values keyed as `<project>/<name>` (handled by the
     /// in-process decrypt path, not here).
     Vault,
-    /// Google Secret Manager via `gcloud` (the original verified backend).
+    /// Google Secret Manager via `gcloud`.
     Gsm(GsmConfig),
     /// Any external manager via a templated CLI (the generic escape hatch).
     Command(CommandBackend),
@@ -73,7 +73,10 @@ impl CommandBackend {
     /// Run the write command, feeding `value` on stdin (never argv).
     pub fn add(&self, name: &str, value: &str) -> Result<(), String> {
         let tmpl = self.write.as_ref().ok_or_else(|| {
-            format!("backend `{}` is read-only (no `write` command configured)", self.kind)
+            format!(
+                "backend `{}` is read-only (no `write` command configured)",
+                self.kind
+            )
         })?;
         let argv = subst(tmpl, name);
         let (prog, args) = argv
@@ -122,8 +125,11 @@ impl Backend {
     /// External arms return the final value (trailing newline already handled).
     pub fn access(&self, name: &str) -> Result<String, String> {
         match self {
-            Backend::Vault => Err("local vault values are read via the in-process decrypt path".into()),
-            // Mirror the historical single-trailing-newline strip for GSM.
+            Backend::Vault => {
+                Err("local vault values are read via the in-process decrypt path".into())
+            }
+            // `gsm::access` hands back raw `gcloud` stdout, which carries one
+            // trailing newline; strip it so both external arms agree.
             Backend::Gsm(cfg) => crate::gsm::access(cfg, name)
                 .map(|v| v.strip_suffix('\n').map(str::to_string).unwrap_or(v)),
             Backend::Command(c) => c.access(name),
@@ -133,7 +139,9 @@ impl Backend {
     /// Write a value. Not valid for `Vault` (use the local vault writer).
     pub fn add(&self, name: &str, value: &str) -> Result<(), String> {
         match self {
-            Backend::Vault => Err("local vault values are written via the in-process vault writer".into()),
+            Backend::Vault => {
+                Err("local vault values are written via the in-process vault writer".into())
+            }
             Backend::Gsm(cfg) => crate::gsm::add(cfg, name, value),
             Backend::Command(c) => c.add(name, value),
         }
@@ -182,13 +190,19 @@ pub fn from_table(t: &toml::Table) -> Result<Backend, String> {
                 .and_then(|b| b.as_bool())
                 .unwrap_or(true);
             Ok(Backend::Command(CommandBackend {
-                kind: t.get("name").and_then(|n| n.as_str()).unwrap_or("command").to_string(),
+                kind: t
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("command")
+                    .to_string(),
                 read,
                 write,
                 strip_trailing_newline,
             }))
         }
-        other => Err(format!("unknown [backend] kind \"{other}\" (expected vault, gsm, or command)")),
+        other => Err(format!(
+            "unknown [backend] kind \"{other}\" (expected vault, gsm, or command)"
+        )),
     }
 }
 

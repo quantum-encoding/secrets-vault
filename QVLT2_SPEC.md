@@ -1,12 +1,13 @@
 # QVLT v2 — Per-Entry Vault Encryption
 
-**Status: DRAFT v2 — reviewed, not yet implemented.** Companion to
+**Status: v2 — implemented and shipped. Every new vault is born in this format.**
+Companion to
 [`BROKER_PROTOCOL.md`](./BROKER_PROTOCOL.md) (approval-dialog election) and
 [`APPROVAL_PROTOCOL.md`](./APPROVAL_PROTOCOL.md) (grant handshake). This doc specifies
 the successor vault file format and the session-broker protocol change that together
 end the "one tap opens the entire jewel room" property of v1.
 
-Revision note: draft v2 incorporates an external design review — Phase 3 write path
+Revision note: v2 incorporates an external design review — Phase 3 write path
 moved to a sealed spool (§7), header gains KDF id + flags + external-context MAC
 input (§4), peer identity moved to `LOCAL_PEERTOKEN` with honest residual-risk
 language (§3.1, §6.2), value lengths bucketed (§4.2), broker passphrase lifetime
@@ -48,9 +49,16 @@ only *aggregate* size — is preserved approximately via length bucketing (§4.2
 - G2: `secrets exec` decrypts exactly the declared key set.
 - G3: `secrets set`/`gen`/`delete`/`import` write **without decrypting unrelated
   entries** (§5.2).
-- G4: The passphrase's lifetime ends at key derivation. The session broker never
-  releases the passphrase or master secret; it serves individual, grant-checked
-  values (§6).
+- G4: The session broker never releases the passphrase or master secret; it serves
+  individual, grant-checked values (§6). The passphrase's lifetime ends at key
+  derivation **on envelope (KDF `0x02`) vaults** — which have no passphrase at all,
+  so there is nothing to outlive derivation. On a **legacy (KDF `0x01`) vault the
+  guarantee is narrower**, and the honest statement is: `secrets unlock` stores the
+  *passphrase itself* in the Touch ID Keychain item, where it stays at rest until
+  `secrets lock` evicts it, and every read re-derives the master from it. Within a
+  single process the passphrase is still zeroized at derivation (§4.3); what
+  persists is the Keychain copy. `secrets migrate`'s pbkdf2 → envelope leg
+  (`ENVELOPE_DESIGN.md` §5) is what retires it, item included.
 - G5: Integrity ≥ v1: per-entry tamper detection, plus detection of entry deletion,
   duplication, reordering, and cross-entry transplants.
 - G6: One expensive KDF per open (PBKDF2 600k stays at vault level; per-entry keys are
@@ -99,6 +107,15 @@ client receives only the requested plaintext value.
   radius of a same-uid compromise from "whole vault, offline, forever" to "declared
   keys, one at a time, while the broker lives, with an audit trail" — and that
   narrowing, not exclusion, is the claim this spec makes.
+- **Same-user manifest writes, on unanchored grants only.** The key set that bounds a
+  grant (§6.2 step 3) is normally the snapshot taken at authorize time and kept in
+  `registry.enc`, which a same-uid attacker cannot rewrite without the master key. A
+  project authorized before it had a central declaration has no snapshot and falls
+  back to `<secrets-dir>/projects.toml`: plaintext, unauthenticated, writable by the
+  same uid the broker is defending against, and re-read on every request. For those
+  grants a same-uid attacker who has already impersonated a granted agent can widen
+  that agent's scope for itself. Re-authorizing the project moves it to the anchored
+  set; `list-projects` reports which grants are still in the fallback mode.
 - **Local (non-broker) reads hold the master secret** in the client process for the
   duration of the operation. Phase 3 scope keys shrink this.
 - **Metadata visibility**: names and bucketed lengths are readable (and, without the
@@ -116,8 +133,17 @@ All integers are big-endian, matching v1's serializer.
 ── Header (28 bytes) ───────────────────────────────────
 [4]   Magic            "QVLT"
 [1]   Version          0x02
-[1]   KDF id           0x01 = PBKDF2-HMAC-SHA256, 600 000 iterations
-                       0x02 = reserved (Argon2id)
+[1]   KDF id           0x01 = PBKDF2-HMAC-SHA256, 600 000 iterations (passphrase master)
+                       0x02 = raw — the master secret IS a full-entropy random
+                              32-byte key (envelope design, ENVELOPE_DESIGN.md).
+                              No derivation; the salt still seeds HKDF (§4.3).
+                              This id retires the former Argon2id reservation:
+                              with the passphrase gone there is nothing to
+                              stretch. The byte advertises how to ACQUIRE the
+                              master; the manifest MAC remains the authority on
+                              whether the master is right. (Lease images written
+                              before this id existed carry 0x01 over a raw key —
+                              readers MUST NOT treat the byte as proof.)
 [2]   Flags            u16, MUST be 0x0000 in this spec.
                        Readers MUST reject any file with an unknown flag bit set.
 [16]  Vault salt       KDF salt — stable across saves (§5.1)
@@ -176,7 +202,10 @@ large values the bucket is proportionally irrelevant, which is acceptable.
 ### 4.3 Key derivation
 
 ```text
-master_secret = KDF(passphrase, vault_salt)                # per header KDF id; 32 B, once per open
+master_secret = per header KDF id (32 B, once per open):
+                0x01: PBKDF2-HMAC-SHA256(passphrase, vault_salt, 600 000)
+                0x02: the raw 32-byte key itself (envelope VMK or lease key —
+                      delivered by the key provider, no derivation)
 entry_key     = HKDF-SHA256(ikm = master_secret, salt = vault_salt,
                             info = "qvlt2:entry:" || u16_be(len(name)) || name)
 mac_key       = HKDF-SHA256(ikm = master_secret, salt = vault_salt,
@@ -189,10 +218,10 @@ Domain separation: the three fixed prefixes are distinct, and the entry info
 length-prefixes the name, making entry infos prefix-free among themselves and robust
 against any future info string.
 
-The expensive KDF runs once per open — G6. HKDF expansions are per-entry and
-effectively free. Immediately after deriving `master_secret`, callers MUST zeroize
-the passphrase (G4); `master_secret` and every derived key are held in `Zeroizing`
-buffers.
+The expensive KDF (0x01 only; 0x02 has none) runs once per open — G6. HKDF
+expansions are per-entry and effectively free. Immediately after deriving
+`master_secret`, callers MUST zeroize the passphrase (G4); `master_secret` and
+every derived key are held in `Zeroizing` buffers.
 
 There is no wrapped-DEK table: the per-entry key is a pure derivation from
 (master_secret, name). Simpler format, nothing extra to keep consistent, and entry
@@ -255,12 +284,13 @@ and re-emit every other record's bytes verbatim.
 
 Consequences and rules:
 
-- Entry keys are long-lived per (passphrase, salt, name). Re-encrypting the same name
+- Entry keys are long-lived per (master, salt, name). Re-encrypting the same name
   many times uses fresh random 96-bit nonces under a fixed key — standard random-nonce
   GCM bounds, negligible risk at CLI write volumes.
 - `secrets rekey` performs full decrypt → fresh salt → re-encrypt-all, **including
-  `registry.enc`** (its key derives from `master_secret`, §4.3/§6.2), and MUST be
-  invoked automatically by any future passphrase-change flow. Recommended after
+  `registry.enc`** (its key derives from `master_secret`, §4.3/§6.2). On an envelope
+  (KDF 0x02) vault it also mints a FRESH master and a NEW recovery key (full ceremony,
+  ENVELOPE_DESIGN.md) and rewraps the Secure Enclave envelope. Recommended after
   revoking a party who may have held the master secret.
 - **Rekey vs live session**: a broker holds a `master_secret` derived from the old
   salt; after rekey every broker decryption would fail its MAC check. `rekey`
@@ -272,6 +302,15 @@ Consequences and rules:
   `rekey` MUST scan the secrets dir for stale artifacts (`vault.qvlt.v1.bak`, temp
   files, any prior-format sibling), warn loudly naming each one, and offer deletion.
   A rekey that leaves an old-key ciphertext on disk has not revoked anything.
+
+  **This MUST is not yet met, and the requirement stands.** `warn_stale_siblings`
+  probes three hard-coded paths — `vault.qvlt.v1.bak`, `.vault.qvlt.tmp`, and the
+  pre-QVLT `vault.enc` — and does no directory scan, so any other prior-format
+  sibling, stray temp file, or hand-made copy is neither found nor named. It also
+  makes no offer: it prints the paths it found and an instruction for the operator
+  to `trash` them, with no prompt and no deletion. Until a `read_dir` sweep and a
+  deletion prompt land, the operator, not `rekey`, is the one who has to be sure
+  the directory is clean.
 
 ### 5.2 Write path (no-read splice)
 
@@ -323,9 +362,13 @@ checks, broker responses, etc. always operate on MAC-verified state).
 ## 6. Session broker v2 — key server, not passphrase dispenser
 
 Transport unchanged: `~/.secrets/session.sock`, 0600 inside the 0700 dir, daemon
-started by `secrets session <min>` via the hidden `__session-serve` (passphrase over
-stdin pipe), ended by `secrets lock` / lifetime expiry. What changes is the protocol
-and the trust model.
+started by `secrets session <min>` via the hidden `__session-serve`, ended by
+`secrets lock` / lifetime expiry. The stdin pipe carries the **32-byte master as
+64 hex characters** — never the passphrase: the parent acquires the master (envelope
+unwrap, or PBKDF2 + `MasterSecret::into_raw_key` on a legacy vault) and ships only
+that, so one pipe protocol serves both vault generations and the passphrase no
+longer crosses any process boundary in any form. What changes beyond that is the
+protocol and the trust model.
 
 ### 6.1 Protocol
 
@@ -371,32 +414,111 @@ per-request:
    privilege boundary.)
 2. **Grant check**: broker requires `grant_for(agent, project)` — the identical check
    `exec` performs, now enforced by the party holding the key material.
-3. **Manifest check**: the requested key must appear in the project's declared key set
-   (`.secrets.toml` names recorded at authorize time / the scoped `project/KEY`
-   namespace), so a granted agent still can't enumerate outside its scope.
+3. **Manifest check**: the requested key must appear in the project's authorized key
+   set, so a granted agent still can't enumerate outside its scope.
+
+   The authoritative set is the one `secrets authorize` snapshotted into
+   `Registry.projects[<project>].keys` when a human approved the grant. It lives
+   inside `registry.enc`, so widening it costs the master key and a tap. Where an
+   anchor exists the central manifest is not consulted at all, and editing it cannot
+   widen the grant.
+
+   `<secrets-dir>/projects.toml` (`[projects.<name>] secrets = [...]` — the same file
+   `lease` honours) is the fallback, used only for a project authorized before it had
+   a declaration to snapshot. A `.secrets.toml` in the caller's working directory is
+   never consulted for either: the process asking to read a key must not get to
+   declare which keys it may read. A project with neither an anchor nor a file entry
+   **fails closed** — "no declaration recorded" is not "no manifest, allow
+   everything", which would leave every bare key in the vault reachable through
+   exactly the ad-hoc projects nobody wrote a manifest for.
+
+   **The same rule binds `exec` (normative).** When `exec` resolves its caller to an
+   agent through process ancestry, every name in that agent's resolved key list is
+   checked against `projects.toml` before the vault is opened, and any name the file
+   does not declare for the project — or an undeclared project — is refused. Because
+   the broker, lease and Touch ID paths all take that same list, one check bounds all
+   three. A human running `exec` with no resolved agent keeps `load_manifest`'s
+   preference for a repo-local `.secrets.toml`; that preference is a convenience for
+   the person who owns the checkout, and an escalation for anything else.
+
+   **Residual risk (stated honestly).** An anchored project is bounded by the
+   encrypted registry and a same-user write to `projects.toml` buys nothing. An
+   **unanchored** one is not: the file is plaintext, unauthenticated and
+   same-user-writable, so an agent already granted such a project can append names to
+   its set and ask for them, and step 4's bare-key fallback resolves a widened name to
+   a shared unscoped entry. For those grants the manifest bounds an honest caller and
+   gives the audit log a scope to record against, and is **not** a boundary against a
+   caller with write access to the secrets dir.
+
+   Anchoring is the same move `LEASE_DESIGN.md` makes for the lease TTL ("the agent
+   has arbitrary read/write on `~/.config/secrets/`", so the expiry rides a Keychain
+   item rather than a file). A grant reaches the stronger mode by being authorized
+   once while its project is declared centrally; `secrets list-projects` reports which
+   mode each grant is in, and `exec` says so as it runs, because a grant sitting in
+   the weaker mode is only a risk while nobody can see that it is.
 4. Derive the one entry key from the *current* vault file (re-read per request — a
    `set` during the session window is picked up naturally), decrypt the one record,
-   respond with the true-length value, zeroize.
+   respond with the true-length value, zeroize. Name resolution tries the scoped
+   `project/KEY` first and falls back to the bare `KEY` — the same order `get -p`,
+   `exec` and `lease` use, so a declared name resolves to a shared unscoped entry
+   where no project-scoped one exists. The fallback widens *where* a permitted name's
+   value may live, never *which* names are permitted — steps 2–3 settle that,
+   subject to their residual risk above.
 
-**Passphrase lifetime in the broker (G4).** At startup the daemon reads the
-passphrase from its stdin pipe, derives `master_secret` and `registry_key` (§4.3),
-and **zeroizes the passphrase immediately**. It never holds the passphrase for its
-lifetime — only derived keys. This requires `registry.enc` to move off
+**Master-key lifetime in the broker (G4).** At startup the daemon reads the hex
+master from its stdin pipe, validates its exact shape, builds `master_secret` via
+`from_raw_key` and `registry_key` (§4.3), and **zeroizes the hex immediately**. The
+passphrase never reaches the broker process at all — the parent derives (or SE-unwraps)
+the master and hands over only that. This requires `registry.enc` to move off
 direct-passphrase encryption: **registry v2** uses a raw-key AES-256-GCM container
 under `registry_key` (no per-file PBKDF2 — the expensive KDF already happened at the
 vault level). Non-broker paths (`exec` fallback, `authorize`, `revoke`) derive the
 same way. `secrets migrate` converts the registry container; `rekey` re-encrypts it
 (§5.1).
 
-Requests failing any step get their `ERR` per §6.1 and are logged to
-`~/.secrets/session.log` (0600; timestamp, agent, project, key **name**, verdict —
+Requests failing any step get their `ERR` per §6.1. The audit log is
+`<secrets-dir>/session.log` (0600; timestamp, agent, project, key **name**, verdict —
 never values).
+
+**Which outcomes are audited (normative, and narrower than "every request").** A
+verdict is logged only once the broker has an agent name to attribute it to, so the
+log is a record of *what granted agents did*, not of everything that arrived on the
+socket:
+
+| Outcome | Logged as |
+|---|---|
+| value served | `SERVE agent=… project/key` |
+| granted, in-manifest, key absent from the vault | `UNKNOWN agent=… project/key` |
+| ancestry resolves no agent for the peer pid | `DENY pid=… (no agent) project/key` |
+| agent holds no grant for the project | `DENY agent=… (no grant) project/key` |
+| key outside the project's declared set | `DENY agent=… (outside manifest) project/key` |
+| project absent from `projects.toml` | `DENY agent=… (project not declared) project/key` |
+| project or key name fails the §4.1 grammar | — |
+| no peer identity from the kernel | — |
+| peer is not the same user | — |
+| registry fails to load or decrypt | — |
+| vault read, `VaultReader::open`, or manifest-MAC failure | — |
+| entry uses an unservable scheme (`ERR scheme`) | — |
+| unparseable request line | — |
+
+The unlogged rows are the pre-identity and infrastructure classes: the broker either
+has no agent to name or has already lost the state it would need to describe the
+failure. The consequence must not be discovered by whoever reads the log after an
+incident, so it is stated here: **a prober leaves no trace.** `GET ../evil KEY` is
+rejected by the name grammar and logged nowhere; so are a cross-user connect attempt,
+a flood of malformed lines, and every `ERR scheme`. Attributable logging for those
+classes — peer pid and uid, with no agent name — is unimplemented; the log answers
+"what did my agents read", not "who knocked".
 
 ### 6.3 Client fallback ordering (`get_passphrase_prompted` successor)
 
-For **reads**, the client tries: `SECRETS_PASSPHRASE` env (unchanged, discouraged) →
-broker `GET` (per-key) → Touch ID Keychain read + local v2 selective decrypt → TTY
-prompt → fail closed. For **writes** during a session window: the broker is read-only
+For **reads**, the client tries: test-fuel env (`SECRETS_MASTER_KEY` on envelope
+vaults, `SECRETS_PASSPHRASE` on legacy ones — both honoured ONLY beside
+`SECRETS_DIR`, both scrubbed from every `exec` child, both the same hazard class:
+a full-vault unlock in ambient process state) → broker `GET` (per-key) → the
+platform keystore (envelope: Secure Enclave unwrap; legacy: Touch ID Keychain
+read) + local v2 selective decrypt → TTY prompt (recovery key / passphrase) →
+fail closed. For **writes** during a session window: the broker is read-only
 by design — writes always take the Keychain/TTY path (a tap). Rationale: the session
 exists for unattended `exec` drains; humans initiating writes are present to tap.
 
@@ -436,7 +558,13 @@ are safe either way.
 - **Explicit only, first release**: `secrets migrate` — one unlock, read v1, write v2
   atomically (vault + registry container, §6.2), preserving the v1 file as
   `vault.qvlt.v1.bak` (0600; ciphertext under the same passphrase — delete it once
-  confident, and `rekey` will nag about it, §5.1). In the first v2 release, ordinary
+  confident, and `rekey` will nag about it, §5.1). **The backup is best-effort, not a
+  precondition**: both the open and the write of `vault.qvlt.v1.bak` discard their
+  errors, and the migration proceeds either way — so a full disk or a permission
+  problem leaves no backup and says nothing about it. The v2 write that follows is
+  itself atomic (§5.2), so the failure mode is "migrated vault, no v1 copy to fall
+  back to", never a lost vault; an operator who wants the v1 ciphertext guaranteed
+  should copy it aside before running `migrate`. In the first v2 release, ordinary
   writes to a v1 vault **stay v1** and print a migrate hint: a silently-upgrading
   `set` would brick reads for any older binary sharing the file (dotfiles sync,
   second machine on the previous release). A release later, writes auto-upgrade.
